@@ -95,33 +95,70 @@ pub fn owed(dir: &Path) -> bool {
         && (dir.join(UNFINISHED).is_file() || orphaned(dir))
 }
 
-fn untouched_for(path: &Path, now: SystemTime, age: Duration) -> bool {
-    std::fs::metadata(path)
-        .and_then(|m| m.modified())
-        .is_ok_and(|at| now.duration_since(at).is_ok_and(|ago| ago >= age))
+/// How long until `dir` has sat untouched long enough to tell a build that died from one still
+/// running (zero once it has), or `None` when its files can't tell (missing, or dated ahead).
+fn settles_in(dir: &Path, now: SystemTime) -> Option<Duration> {
+    let (paths, age) = if orphaned(dir) {
+        (
+            vec![dir.to_path_buf(), dir.join(VIDEO), dir.join(AUDIO)],
+            ORPHAN_SETTLE,
+        )
+    } else {
+        (vec![dir.join(UNFINISHED)], SETTLE)
+    };
+    paths.iter().try_fold(Duration::ZERO, |longest, path| {
+        let at = std::fs::metadata(path).and_then(|m| m.modified()).ok()?;
+        Some(longest.max(age.saturating_sub(now.duration_since(at).ok()?)))
+    })
 }
 
-/// Bundles in `captures` whose build never finished and hasn't been retried.
-pub fn pending(captures: &Path, now: SystemTime) -> Vec<PathBuf> {
+/// Bundles in `captures` whose build never finished and hasn't been retried, settled or not.
+fn owed_in(captures: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(captures) else {
         return Vec::new();
     };
     let mut dirs: Vec<PathBuf> = entries
         .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|dir| {
-            dir.extension().is_some_and(|ext| ext == "scrawl")
-                && owed(dir)
-                && if orphaned(dir) {
-                    [dir.clone(), dir.join(VIDEO), dir.join(AUDIO)]
-                        .iter()
-                        .all(|path| untouched_for(path, now, ORPHAN_SETTLE))
-                } else {
-                    untouched_for(&dir.join(UNFINISHED), now, SETTLE)
-                }
-        })
+        .filter(|dir| dir.extension().is_some_and(|ext| ext == "scrawl") && owed(dir))
         .collect();
     dirs.sort();
     dirs
+}
+
+/// Bundles in `captures` whose build never finished and hasn't been retried.
+pub fn pending(captures: &Path, now: SystemTime) -> Vec<PathBuf> {
+    owed_in(captures)
+        .into_iter()
+        .filter(|dir| settles_in(dir, now) == Some(Duration::ZERO))
+        .collect()
+}
+
+/// Rebuilds each of `dirs` once it has settled, sleeping until the next one does. One that got
+/// built or tried meanwhile, or can't tell, is dropped.
+fn rebuild_when_settled(
+    mut dirs: Vec<PathBuf>,
+    now: impl Fn() -> SystemTime,
+    sleep: impl Fn(Duration),
+    mut rebuild: impl FnMut(&Path),
+) {
+    while !dirs.is_empty() {
+        let at = now();
+        let mut next: Option<Duration> = None;
+        dirs.retain(|dir| match settles_in(dir, at).filter(|_| owed(dir)) {
+            Some(Duration::ZERO) => {
+                rebuild(dir);
+                false
+            }
+            Some(left) => {
+                next = Some(next.map_or(left, |next| next.min(left)));
+                true
+            }
+            None => false,
+        });
+        if let Some(wait) = next {
+            sleep(wait);
+        }
+    }
 }
 
 /// What an orphaned bundle's build would have been given: its whole video as a Screen capture.
@@ -219,37 +256,44 @@ pub fn rebuild(dir: &Path, media: &Media) -> Result<String> {
     result
 }
 
-/// At launch: rebuilds unfinished bundles in a child process, so a crash there leaves the app up.
+/// At launch: rebuilds unfinished bundles, each in a child process so a crash there leaves the
+/// app up. This process hasn't built anything yet, so every bundle owed now died with an earlier
+/// one; one whose journal is too young to tell (an update relaunched the app mid-build) is
+/// rebuilt once it settles. A bundle that becomes owed after launch is never touched.
 pub fn start() {
-    let captures = crate::handoff::default_captures_dir();
-    if pending(&captures, SystemTime::now()).is_empty() {
+    let owed = owed_in(&crate::handoff::default_captures_dir());
+    if owed.is_empty() {
         return;
     }
     let _ = std::thread::Builder::new()
         .name("scrawl-recover".into())
         .spawn(move || {
-            let Ok(exe) = std::env::current_exe() else {
-                return;
-            };
-            let mut command = std::process::Command::new(exe);
-            command
-                .arg("recover")
-                .arg("--captures")
-                .arg(&captures)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null());
-            #[cfg(target_os = "windows")]
-            {
-                use std::os::windows::process::CommandExt;
-                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                command.creation_flags(CREATE_NO_WINDOW);
-            }
-            match command.status() {
-                Ok(status) => scrawl_log(format!("recover: finished ({status})")),
-                Err(error) => scrawl_log(format!("recover: could not start: {error}")),
-            }
+            rebuild_when_settled(owed, SystemTime::now, std::thread::sleep, rebuild_in_child);
         });
+}
+
+/// `scrawl recover <dir>` in a child process.
+fn rebuild_in_child(dir: &Path) {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let mut command = std::process::Command::new(exe);
+    command
+        .arg("recover")
+        .arg(dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    match command.status() {
+        Ok(status) => scrawl_log(format!("recover: finished ({status})")),
+        Err(error) => scrawl_log(format!("recover: could not start: {error}")),
+    }
 }
 
 /// `scrawl recover`: rebuilds each pending bundle once, in place.
@@ -312,6 +356,45 @@ mod tests {
 
         finished(&crashed);
         assert!(pending(&captures, later).is_empty());
+    }
+
+    /// Dec 13: an update relaunched the app 126 ms into a build, and the new launch found the
+    /// journal too young to rebuild and never looked again.
+    #[test]
+    fn a_build_that_died_just_before_launch_is_rebuilt_once_it_settles() {
+        let captures = temp_dir("relaunch");
+        let bundle = |name: &str| {
+            let dir = captures.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            write(&dir, &unfinished());
+            dir
+        };
+        let died = bundle("a.scrawl");
+        // Still building in another process, which finishes it meanwhile.
+        let live = bundle("b.scrawl");
+        let launch = SystemTime::now();
+        let clock = std::cell::Cell::new(launch);
+        let rebuilt = std::cell::RefCell::new(Vec::new());
+        let late = captures.join("c.scrawl");
+        rebuild_when_settled(
+            owed_in(&captures),
+            || clock.get(),
+            |wait| {
+                std::fs::write(live.join("scrawl.json"), "{}").unwrap();
+                // A capture this process builds after launch.
+                std::fs::create_dir_all(&late).unwrap();
+                write(&late, &unfinished());
+                clock.set(clock.get() + wait);
+            },
+            |dir| rebuilt.borrow_mut().push(dir.to_path_buf()),
+        );
+        assert_eq!(rebuilt.into_inner(), vec![died]);
+        let waited = clock.get().duration_since(launch).unwrap();
+        assert!(
+            waited <= SETTLE && waited + Duration::from_secs(5) > SETTLE,
+            "waited {waited:?} for a {SETTLE:?} settle"
+        );
+        assert!(owed(&late), "left for the build that owns it");
     }
 
     const W: u32 = 320;
