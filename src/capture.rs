@@ -629,6 +629,20 @@ impl ScreenCaptureSession {
         }
     }
 
+    /// A session with nothing sampling the screen: stopping it gives one synthetic frame.
+    #[cfg(test)]
+    pub fn without_sampler() -> Self {
+        Self {
+            started_at: Instant::now(),
+            stopping: Arc::new(AtomicBool::new(false)),
+            urgent_snapshot: Arc::new(AtomicBool::new(false)),
+            frames: Arc::new(Mutex::new(CandidateBuffer::new(CANDIDATE_BUDGET_BYTES))),
+            video_offset_ms: Arc::new(AtomicU64::new(0)),
+            sampler_thread: None,
+            _recording: crate::retention::Recording::start(),
+        }
+    }
+
     pub fn request_immediate_frame(&self) {
         self.urgent_snapshot.store(true, Ordering::Release);
         if let Some(ref handle) = self.sampler_thread {

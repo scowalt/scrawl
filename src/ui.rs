@@ -502,6 +502,7 @@ fn start_video_export() {
     let spawned = std::thread::Builder::new()
         .name("scrawl-export".into())
         .spawn(move || {
+            let _busy = crate::retention::Recording::start();
             let result = crate::handoff::load_bundle(std::path::Path::new("latest")).and_then(
                 |(dir, bundle)| {
                     let options = crate::export::Options {
@@ -688,6 +689,80 @@ enum CaptureSource {
     Phone(PhoneSession),
     /// `scrawl lab pill`: nothing is captured.
     Lab,
+}
+
+/// A capture's bundle, built off the main thread, and the hold that keeps an update from
+/// relaunching the app (`retention::busy`) until it's dropped, once the bundle is copied.
+struct Finished {
+    built: anyhow::Result<(PathBuf, ScrawlBundle, String)>,
+    duration_ms: u64,
+    busy: crate::retention::Recording,
+}
+
+/// Stops `source`'s recording and builds its bundle in `bundle_dir`. The hold is taken while the
+/// session still has its own, which ends when the recording stops, so the app stays busy from
+/// the recording to its bundle.
+fn finish_capture(
+    source: CaptureSource,
+    bundle_dir: &std::path::Path,
+    target: TargetInfo,
+    events: Vec<crate::model::InteractionEvent>,
+    strokes: Vec<crate::model::Stroke>,
+) -> Finished {
+    let busy = crate::retention::Recording::start();
+    let (built, duration_ms) = match source {
+        CaptureSource::Screen {
+            session,
+            audio,
+            windows,
+        } => {
+            let stop_started = Instant::now();
+            let (recording, recorded_audio, mut activity) = std::thread::scope(|s| {
+                let screen_handle = s.spawn(|| session.stop());
+                let win_handle = s.spawn(|| {
+                    windows
+                        .map(crate::windows::WindowLogger::stop)
+                        .unwrap_or_default()
+                });
+                let audio = audio.and_then(|r| r.stop().ok());
+                (
+                    screen_handle.join().unwrap(),
+                    audio,
+                    win_handle.join().unwrap_or_default(),
+                )
+            });
+            activity.stop_started = Some(stop_started);
+            activity.stop_ms = Some(stop_started.elapsed().as_millis() as u64);
+            let duration_ms = recording.duration_ms;
+            let built = crate::finalize_capture_bundle(
+                bundle_dir,
+                target,
+                recording,
+                strokes,
+                events,
+                recorded_audio,
+                None,
+                activity,
+            );
+            (built, duration_ms)
+        }
+        CaptureSource::Phone(session) => {
+            let built = session.stop().and_then(|recording| {
+                crate::phone::finalize_live_capture(bundle_dir, recording, events, strokes, None)
+            });
+            if let Err(error) = &built {
+                scrawl_log(format!("iPhone capture failed: {error:#}"));
+            }
+            let duration_ms = built.as_ref().map_or(0, |(_, b, _)| b.duration_ms);
+            (built, duration_ms)
+        }
+        CaptureSource::Lab => (Err(anyhow::anyhow!("a lab recording has no bundle")), 0),
+    };
+    Finished {
+        built,
+        duration_ms,
+        busy,
+    }
 }
 
 struct ActiveRecording {
@@ -2962,64 +3037,7 @@ impl ScrawlCoordinator {
         cx.spawn(async move |entity, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move {
-                    let (screen_session, audio_recorder, window_log) = match source {
-                        CaptureSource::Screen {
-                            session,
-                            audio,
-                            windows,
-                        } => (session, audio, windows),
-                        CaptureSource::Phone(session) => {
-                            let finalized = session.stop().and_then(|recording| {
-                                crate::phone::finalize_live_capture(
-                                    &bundle_dir,
-                                    recording,
-                                    events,
-                                    strokes,
-                                    None,
-                                )
-                            });
-                            if let Err(error) = &finalized {
-                                scrawl_log(format!("iPhone capture failed: {error:#}"));
-                            }
-                            let duration_ms =
-                                finalized.as_ref().map_or(0, |(_, b, _)| b.duration_ms);
-                            return (finalized, duration_ms);
-                        }
-                        CaptureSource::Lab => {
-                            return (Err(anyhow::anyhow!("a lab recording has no bundle")), 0);
-                        }
-                    };
-                    let stop_started = Instant::now();
-                    let (recording, recorded_audio, mut activity) = std::thread::scope(|s| {
-                        let screen_handle = s.spawn(|| screen_session.stop());
-                        let win_handle = s.spawn(|| {
-                            window_log
-                                .map(crate::windows::WindowLogger::stop)
-                                .unwrap_or_default()
-                        });
-                        let audio = audio_recorder.and_then(|r| r.stop().ok());
-                        (
-                            screen_handle.join().unwrap(),
-                            audio,
-                            win_handle.join().unwrap_or_default(),
-                        )
-                    });
-                    activity.stop_started = Some(stop_started);
-                    activity.stop_ms = Some(stop_started.elapsed().as_millis() as u64);
-                    let duration_ms = recording.duration_ms;
-                    let finalized = crate::finalize_capture_bundle(
-                        &bundle_dir,
-                        target,
-                        recording,
-                        strokes,
-                        events,
-                        recorded_audio,
-                        None,
-                        activity,
-                    );
-                    (finalized, duration_ms)
-                })
+                .spawn(async move { finish_capture(source, &bundle_dir, target, events, strokes) })
                 .await;
 
             // The capture is copied and shown as done as soon as it's built; routing (the
@@ -3027,7 +3045,11 @@ impl ScrawlCoordinator {
             // when the server is down, so its outcome follows when it's ready.
             let routed = entity
                 .update(cx, |coord, cx| {
-                    let (finalized, duration_ms) = result;
+                    let Finished {
+                        built: finalized,
+                        duration_ms,
+                        busy,
+                    } = result;
                     let mut frame_count = 1;
                     let mut routed = None;
                     coord.completed_dir = None;
@@ -3042,6 +3064,7 @@ impl ScrawlCoordinator {
                         }
                         coord.set_review_bundle((dir, bundle), coord.completed_note.clone());
                     }
+                    drop(busy);
                     coord.set_island_phase(IslandPhase::Completed {
                         finished_at: Instant::now(),
                         frame_count,
@@ -5742,6 +5765,42 @@ pub fn run_app(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_update_waits_until_a_finished_capture_is_built_and_copied() {
+        let dir = std::env::temp_dir().join(format!("scrawl-finish-{}.scrawl", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = CaptureSource::Screen {
+            session: ScreenCaptureSession::without_sampler(),
+            audio: None,
+            windows: None,
+        };
+        let target = TargetInfo {
+            mode: CaptureMode::Region,
+            app: None,
+            bundle_id: None,
+            window_title: None,
+            window_id: None,
+            display_id: 1,
+            frame: TargetFrame {
+                x: 0.0,
+                y: 0.0,
+                width: 1280.0,
+                height: 800.0,
+                scale: 1.0,
+            },
+        };
+        let finished = finish_capture(source, &dir, target, Vec::new(), Vec::new());
+        finished.built.as_ref().expect("the bundle builds");
+        assert!(dir.join("scrawl.json").is_file());
+        assert!(
+            crate::retention::busy(),
+            "built but not yet copied: an update still waits"
+        );
+        drop(finished);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn links_run_only_with_the_url_scheme_api_on() {
