@@ -167,7 +167,8 @@ impl Drop for Claim {
     }
 }
 
-/// Held by a running capture; cleanup and re-encoding wait until none is.
+/// Held while a capture records and until its bundle is built, or a recording is exported:
+/// cleanup, re-encoding and updates wait until none is.
 pub struct Recording(());
 
 impl Recording {

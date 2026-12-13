@@ -1429,6 +1429,7 @@ fn ingest_recording(
         std::thread::Builder::new()
             .name("scrawl-ingest-build".into())
             .spawn(move || {
+                let _busy = crate::retention::Recording::start();
                 let built = build_ingested(
                     &movie,
                     &timeline_path,
